@@ -1,0 +1,20 @@
+{
+    "recognised_sales_statuses": [
+        "Completed"
+    ],
+    "excluded_statuses": [
+        "Pending",
+        "Cancelled",
+        "Returned"
+    ],
+    "source": "default",
+    "filtered_reports": [
+        "monthly_revenue",
+        "category_performance",
+        "top_customers",
+        "average_order_value",
+        "top_products",
+        "customer_segment_sales"
+    ],
+    "status_report": "order_status_revenue"
+}

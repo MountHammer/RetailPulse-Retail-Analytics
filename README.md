@@ -62,6 +62,7 @@ The pipeline can be run as individual steps or through the one-command runner. T
 - Rejected order items: 1,998
 - Order-item data trust score: 98.0%
 - Rejected records are separated into quarantine files with reason codes.
+- Order-item quantities must be whole numbers: fractional values (for example `2.5`) are quarantined with `NON_INTEGER_QUANTITY` instead of failing the warehouse load. Integer-valued floats such as `2.0` are accepted.
 
 The sample deliberately includes invalid records so the validation and quarantine process can be demonstrated. A `REVIEW_REQUIRED` quality status means that records were rejected for review; it does not mean the pipeline itself failed.
 
@@ -91,7 +92,7 @@ Foreign-key validation completed successfully.
 
 ## Business Analytics
 
-The pipeline generates six analytical reports:
+The pipeline generates seven analytical reports:
 
 1. Monthly Revenue
 2. Category Performance
@@ -99,8 +100,26 @@ The pipeline generates six analytical reports:
 4. Average Order Value
 5. Top 10 Products
 6. Customer Segment Sales
+7. Order Status Revenue (`order_status_revenue.csv`)
 
-All six reports are exported as CSV files into `reports/analytics/`.
+All seven reports are exported as CSV files into `reports/analytics/`.
+
+### Revenue recognition rule
+
+`fact_sales` contains every validated order item regardless of order status. Reports 1–6 count only **recognised sales**: order items whose `dim_order.order_status` is in the configured recognised-status list. The default is **`Completed` only**. Pending orders are not yet fulfilled, Cancelled orders never became sales, and Returned orders were reversed.
+
+The rule is defined as `DEFAULT_RECOGNISED_SALES_STATUSES` in `scripts/run_analytics.py` and can be overridden per run:
+
+```powershell
+python scripts/run_pipeline.py --recognised-statuses Completed,Returned
+python scripts/run_analytics.py --recognised-statuses Completed,Returned
+```
+
+Status values must exactly match the source values (`Completed`, `Pending`, `Cancelled`, `Returned`); empty or unknown values stop the run. The status list is passed to DuckDB as a query parameter.
+
+Report 7 lists **every** order status, including orders with no order items (via `dim_order LEFT JOIN fact_sales`). Its amount column is named `associated_net_amount`, not revenue, and `is_recognised_sale` shows which statuses are counted as revenue. Its amounts therefore add up to the full `fact_sales` total, while reports 1–6 cover only recognised sales.
+
+The rule actually applied is written to `reports/analytics/revenue_rule.json` and copied into the run record (`revenue_recognition`) in `reports/pipeline_runs.jsonl`.
 
 ## Project Structure
 
@@ -133,6 +152,7 @@ RetailPulse-Retail-Analytics/
 ├── src/
 │   └── quality.py
 ├── tests/
+│   ├── test_analytics.py
 │   ├── test_pipeline.py
 │   └── test_quality.py
 ├── requirements.txt
@@ -208,9 +228,9 @@ The verification compares the two warehouse snapshots, including row counts, net
 
 ### Reconciliation and run history
 
-The pipeline runner compares the validated order-item row count, net revenue, and total quantity against the loaded `fact_sales` table. All three comparisons must match for the run to be recorded as successful. Foreign-key orphan checks are also performed during warehouse loading.
+The pipeline runner compares the validated order-item row count, net revenue, and total quantity against the loaded `fact_sales` table. Reconciliation covers all loaded order items, independent of the revenue recognition rule. Each check listed in `REQUIRED_RECONCILIATION_CHECKS` must be present and exactly `True`. If any check is missing, false, or produced no result at all (for example, missing database or validated files), the run is recorded as `FAILED` and exits with a non-zero code. Foreign-key orphan checks are also performed during warehouse loading.
 
-Each run appends a JSON record to `reports/pipeline_runs.jsonl`. The record includes a run ID, UTC timestamps, parameters, step durations, source/valid/rejected counts, warehouse row counts, reconciliation results, status, and failure details when applicable.
+Each run appends a JSON record to `reports/pipeline_runs.jsonl`. The record includes a run ID, UTC timestamps, parameters, step durations, source/valid/rejected counts, warehouse row counts, reconciliation results, the effective revenue recognition rule, status, and failure details when applicable.
 
 The repository includes a run-history file as execution evidence. Running the pipeline again appends another record to that file.
 
@@ -224,7 +244,13 @@ python -m pytest -v
 
 The test suite covers data-quality rules and edge cases such as invalid prices, missing or malformed values, invalid references, duplicate order-item IDs, amount mismatches, empty batches, and missing required columns. It also includes a pipeline failure-handling test to check that a failed stage is recorded and returns a non-zero result.
 
-The latest local test run completed with **14 tests passing**.
+Regression tests cover:
+
+- fractional quantities being quarantined rather than breaking the fact build (`tests/test_quality.py`)
+- missing, false, or non-boolean reconciliation results failing the run, and the effective revenue rule being recorded (`tests/test_pipeline.py`)
+- the recognised-status filter, parameter binding, and the order-status report, run against an in-memory DuckDB warehouse (`tests/test_analytics.py`)
+
+The latest local test run completed with **94 tests passing**.
 
 ## Data Dictionary and Design Decisions
 

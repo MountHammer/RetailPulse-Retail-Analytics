@@ -27,6 +27,11 @@ SOURCE_FILES = {
     "order_items": RAW_DIR / "order_items.csv",
 }
 
+# Accepted source values for orders.order_status. scripts/run_analytics.py
+# keeps a copy (KNOWN_ORDER_STATUSES) because it runs as a standalone script;
+# tests/test_analytics.py asserts that the two stay identical.
+VALID_ORDER_STATUSES = ("Completed", "Pending", "Cancelled", "Returned")
+
 
 # ---------------------------------------------------------
 # DATA LOADING
@@ -254,9 +259,7 @@ def validate_orders(orders, valid_customer_ids):
 
     add_reason(
         reasons,
-        ~df["order_status"].isin(
-            ["Completed", "Pending", "Cancelled", "Returned"]
-        ),
+        ~df["order_status"].isin(VALID_ORDER_STATUSES),
         "INVALID_ORDER_STATUS",
     )
 
@@ -349,6 +352,17 @@ def validate_order_items(items, valid_order_ids, valid_product_ids):
         reasons,
         quantity.isna() | ~np.isfinite(quantity) | quantity.le(0),
         "INVALID_QUANTITY",
+    )
+
+    # Quantity must be a whole number of units. Integer-valued floats such
+    # as 2.0 are accepted; fractional values such as 2.5 are quarantined
+    # here instead of failing the warehouse load in build_fact_sales.
+    add_reason(
+        reasons,
+        quantity.notna()
+        & np.isfinite(quantity)
+        & quantity.mod(1).ne(0),
+        "NON_INTEGER_QUANTITY",
     )
 
     # Price validation

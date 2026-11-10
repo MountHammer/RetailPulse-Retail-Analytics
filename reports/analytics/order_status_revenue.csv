@@ -1,0 +1,5 @@
+order_status,is_recognised_sale,orders,orders_with_items,order_items,units,associated_net_amount
+Completed,True,31285,28532,76663,230108,2399695907.57
+Cancelled,False,3221,2983,7954,23861,251058961.27
+Pending,False,3850,3530,9423,28227,295385363.9
+Returned,False,1644,1516,3962,11856,126428295.93

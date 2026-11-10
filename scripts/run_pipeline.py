@@ -3,6 +3,7 @@
 Example:
     python scripts/run_pipeline.py
     python scripts/run_pipeline.py --order-items 200000 --seed 42
+    python scripts/run_pipeline.py --recognised-statuses Completed,Returned
 """
 from __future__ import annotations
 
@@ -23,6 +24,20 @@ REPORT_DIR = BASE_DIR / "reports"
 RUN_LOG = REPORT_DIR / "pipeline_runs.jsonl"
 DB_PATH = BASE_DIR / "database" / "retailpulse.duckdb"
 QUALITY_REPORT = REPORT_DIR / "quality_report.json"
+REVENUE_RULE = REPORT_DIR / "analytics" / "revenue_rule.json"
+
+# Recognised sales statuses the analytics step must apply when no override is
+# given. Must equal run_analytics.DEFAULT_RECOGNISED_SALES_STATUSES; this
+# script runs standalone and cannot import it, so tests guard against drift.
+EXPECTED_DEFAULT_RECOGNISED_STATUSES = ["Completed"]
+
+# Every check listed here must be present and exactly True for a run to
+# succeed. A missing reconciliation result is treated as a failure.
+REQUIRED_RECONCILIATION_CHECKS = (
+    "row_count_match",
+    "net_revenue_match",
+    "units_match",
+)
 
 
 def utc_now() -> str:
@@ -79,11 +94,115 @@ def collect_counts(record: dict) -> None:
                 }
 
 
+def verify_reconciliation(record: dict) -> None:
+    """Raise unless every mandatory reconciliation check is exactly True."""
+
+    reconciliation = record.get("reconciliation")
+
+    if not isinstance(reconciliation, dict) or not reconciliation:
+        raise RuntimeError(
+            "Source-to-warehouse reconciliation results are missing."
+        )
+
+    failed = [
+        check
+        for check in REQUIRED_RECONCILIATION_CHECKS
+        if reconciliation.get(check) is not True
+    ]
+
+    if failed:
+        raise RuntimeError(
+            "Source-to-warehouse reconciliation failed: "
+            + ", ".join(
+                f"{check}={reconciliation.get(check, 'MISSING')!r}"
+                for check in failed
+            )
+        )
+
+
+def split_statuses(value: str) -> list[str]:
+    """Split a comma-separated status list, ignoring surrounding spaces."""
+
+    return [status.strip() for status in value.split(",") if status.strip()]
+
+
+def collect_revenue_rule(record: dict, requested: str | None) -> None:
+    """Record and verify the recognised-status rule analytics applied.
+
+    Raises RuntimeError when revenue_rule.json is missing, malformed, or
+    does not match the expected rule:
+      * no override (requested is None): statuses must equal
+        EXPECTED_DEFAULT_RECOGNISED_STATUSES exactly;
+      * override: statuses must match the requested statuses, in any order.
+    """
+
+    if not REVENUE_RULE.exists():
+        raise RuntimeError(
+            f"Analytics revenue rule was not recorded: {REVENUE_RULE}"
+        )
+
+    try:
+        rule = json.loads(REVENUE_RULE.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(
+            f"Analytics revenue rule is malformed ({REVENUE_RULE}): "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
+
+    if not isinstance(rule, dict):
+        raise RuntimeError(
+            "Analytics revenue rule is malformed: expected a JSON object, "
+            f"got {type(rule).__name__}."
+        )
+
+    # Keep the recorded rule in the run log even if it fails verification.
+    record["revenue_recognition"] = rule
+
+    applied = rule.get("recognised_sales_statuses")
+
+    if (
+        not isinstance(applied, list)
+        or not applied
+        or not all(isinstance(s, str) and s for s in applied)
+        or len(set(applied)) != len(applied)
+    ):
+        raise RuntimeError(
+            "Analytics revenue rule is malformed: "
+            "'recognised_sales_statuses' must be a non-empty list of "
+            f"unique, non-empty strings, got {applied!r}."
+        )
+
+    if requested is None:
+        if applied != EXPECTED_DEFAULT_RECOGNISED_STATUSES:
+            raise RuntimeError(
+                f"Analytics applied recognised statuses {applied!r}, but the "
+                "default rule requires "
+                f"{EXPECTED_DEFAULT_RECOGNISED_STATUSES!r}."
+            )
+        return
+
+    expected = split_statuses(requested)
+    if set(applied) != set(expected):
+        raise RuntimeError(
+            f"Analytics applied recognised statuses {applied!r}, but "
+            f"{requested!r} was requested."
+        )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run the full RetailPulse pipeline.")
     parser.add_argument("--order-items", type=int, default=100_000)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--anomaly-rate", type=float, default=0.02)
+    parser.add_argument(
+        "--recognised-statuses",
+        default=None,
+        help=(
+            "Comma-separated order statuses counted as recognised sales in "
+            "revenue reports. Defaults to the rule in scripts/run_analytics.py "
+            "(Completed only)."
+        ),
+    )
     args = parser.parse_args()
 
     if args.order_items < 1:
@@ -108,24 +227,24 @@ def main() -> int:
     overall_start = time.perf_counter()
     python = sys.executable
 
+    analytics_command = [python, "scripts/run_analytics.py"]
+    if args.recognised_statuses is not None:
+        analytics_command += ["--recognised-statuses", args.recognised_statuses]
+
     commands = [
         ("generate_data", [python, "scripts/generate_data.py", "--order-items", str(args.order_items), "--seed", str(args.seed), "--anomaly-rate", str(args.anomaly_rate)]),
         ("quality_validation", [python, "-m", "src.quality"]),
         ("warehouse_initialization", [python, "scripts/init_warehouse.py"]),
         ("warehouse_load", [python, "scripts/load_warehouse.py"]),
-        ("analytics", [python, "scripts/run_analytics.py"]),
+        ("analytics", analytics_command),
     ]
 
     try:
         for name, command in commands:
             run_step(name, command, record["step_durations_seconds"])
         collect_counts(record)
-        reconciliation = record.get("reconciliation", {})
-        if reconciliation and not all(
-            reconciliation.get(key, False)
-            for key in ("row_count_match", "net_revenue_match", "units_match")
-        ):
-            raise RuntimeError("Source-to-warehouse reconciliation failed.")
+        verify_reconciliation(record)
+        collect_revenue_rule(record, args.recognised_statuses)
         record["status"] = "SUCCESS"
         return_code = 0
     except Exception as exc:

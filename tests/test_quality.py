@@ -151,3 +151,67 @@ def test_discount_outside_business_range_is_rejected():
     )
     assert valid.empty
     assert "INVALID_DISCOUNT" in rejected.iloc[0]["rejection_reasons"]
+
+
+# ---------------------------------------------------------
+# Regression: fractional quantities are quarantined
+# ---------------------------------------------------------
+
+def test_fractional_quantity_is_quarantined():
+    # Amounts are internally consistent, so the only defect is the
+    # fractional quantity itself.
+    item = make_order_item(
+        quantity=2.5, gross_amount=25.00, net_amount=22.50,
+    )
+    valid, rejected = validate_order_items(
+        pd.DataFrame([item]),
+        valid_order_ids={"ORD001"}, valid_product_ids={"PROD001"},
+    )
+    assert valid.empty
+    assert len(rejected) == 1
+    assert rejected.iloc[0]["rejection_reasons"] == "NON_INTEGER_QUANTITY"
+
+
+def test_integer_valued_float_quantity_is_accepted():
+    valid, rejected = validate_order_items(
+        pd.DataFrame([make_order_item(quantity=2.0)]),
+        valid_order_ids={"ORD001"}, valid_product_ids={"PROD001"},
+    )
+    assert len(valid) == 1
+    assert rejected.empty
+
+
+def test_fractional_quantity_no_longer_breaks_fact_build():
+    """Valid output of a mixed batch must load into the fact table."""
+    from datetime import date
+
+    from scripts.load_warehouse import build_fact_sales
+
+    items = pd.DataFrame([
+        make_order_item(order_item_id="OI001"),
+        make_order_item(
+            order_item_id="OI002", quantity=2.5,
+            gross_amount=25.00, net_amount=22.50,
+        ),
+    ])
+    valid, rejected = validate_order_items(
+        items, valid_order_ids={"ORD001"}, valid_product_ids={"PROD001"},
+    )
+    assert list(rejected["order_item_id"]) == ["OI002"]
+
+    orders = pd.DataFrame([{
+        "order_id": "ORD001", "customer_id": "C001",
+        "order_timestamp": "2026-10-15 10:00:00",
+    }])
+
+    fact = build_fact_sales(
+        valid,
+        orders,
+        customer_keys={"C001": 1},
+        product_keys={"PROD001": 1},
+        order_keys={"ORD001": 1},
+        date_keys={date(2026, 10, 15): 20261015},
+    )
+
+    assert list(fact["order_item_id"]) == ["OI001"]
+    assert fact["quantity"].dtype == "int64"
